@@ -439,7 +439,7 @@ export class Paginator extends HTMLElement {
     #margin = 0
     #index = -1
     #anchor = 0 // anchor view to a fraction (0-1), Range, or Element
-    #justAnchored = false
+    #anchoredStart = null
     #locked = false // while true, prevent any further navigation
     #styles
     #styleMap = new WeakMap()
@@ -559,8 +559,8 @@ export class Paginator extends HTMLElement {
         this.#container.addEventListener('scroll', () => this.dispatchEvent(new Event('scroll')))
         this.#container.addEventListener('scroll', debounce(() => {
             if (this.scrolled) {
-                if (this.#justAnchored) this.#justAnchored = false
-                else this.#afterScroll('scroll')
+                this.#afterScroll('scroll')
+                this.#anchoredStart = null
             }
         }, 250))
 
@@ -953,9 +953,12 @@ export class Paginator extends HTMLElement {
         const range = this.#getVisibleRange()
         this.#lastVisibleRange = range
         // don't set new anchor if relocation was to scroll to anchor
-        if (reason !== 'selection' && reason !== 'navigation' && reason !== 'anchor')
+        if (reason === 'selection' || reason === 'navigation' || reason === 'anchor')
+            this.#anchoredStart = this.start
+        else if (reason !== 'scroll' || this.start !== this.#anchoredStart) {
             this.#anchor = range
-        else this.#justAnchored = true
+            this.#anchoredStart = null
+        }
 
         const index = this.#index
         const detail = { reason, range, index }
@@ -1024,10 +1027,19 @@ export class Paginator extends HTMLElement {
         const resolved = await target
         if (this.#canGoToIndex(resolved.index)) return this.#goTo(resolved)
     }
+    get atSectionStart() {
+        return this.start <= 2
+    }
+    get atSectionEnd() {
+        const el = this.#container
+        const limit = this.scrollProp === 'scrollTop'
+            ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth
+        return limit - this.start <= 2
+    }
     #scrollPrev(distance) {
         if (!this.#view) return true
         if (this.scrolled) {
-            if (this.start > 0) return this.#scrollTo(
+            if (!this.atSectionStart) return this.#scrollTo(
                 Math.max(0, this.start - (distance ?? this.size)), null, true)
             return true
         }
@@ -1038,7 +1050,7 @@ export class Paginator extends HTMLElement {
     #scrollNext(distance) {
         if (!this.#view) return true
         if (this.scrolled) {
-            if (this.viewSize - this.end > 2) return this.#scrollTo(
+            if (!this.atSectionEnd) return this.#scrollTo(
                 Math.min(this.viewSize, distance ? this.start + distance : this.end), null, true)
             return true
         }
@@ -1070,7 +1082,7 @@ export class Paginator extends HTMLElement {
                 index,
                 anchor: prev ? () => 1 : () => 0,
             })
-            if (index != null || !this.hasAttribute('animated')) await wait(100)
+            if (!this.scrolled && (index != null || !this.hasAttribute('animated'))) await wait(100)
         } finally {
             this.#locked = false
         }

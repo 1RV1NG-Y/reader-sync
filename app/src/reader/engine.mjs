@@ -5,8 +5,7 @@
 // run time. Known engine behaviour, checked rather than assumed:
 // - Scrolled mode renders ONE section (chapter) at a time, and foliate-js ignores touch in
 //   scrolled mode, so a swipe can't leave a chapter (or a cover that doesn't scroll at all).
-//   We add that: a swipe that starts at the end of a chapter and keeps going loads the next
-//   one, and at the start the previous one. We don't stitch chapters.
+//   A fresh swipe or wheel gesture at a chapter edge turns to the adjacent section. We don't stitch chapters.
 // - In scrolled mode foliate-js reports scroll-driven relocations 250 ms after scrolling stops.
 //   `liveLocator()` closes that gap: when a scroll happened after the last relocate, it reads
 //   the location at the top of the viewport directly, so a close/background right after a
@@ -15,6 +14,7 @@
 //   mode, no reflow settings. The PDF locator is { page, offset: 0 }. Each page is its own
 //   document (canvas + text layer); in sepia and dark each rendered canvas is recoloured
 //   (settings.mjs `pdfPalette`), unless the book keeps its own colours.
+import { watchChapterGestures } from './chapter-gestures.mjs';
 import { makeSnippet } from '../locator.mjs';
 import { bookCSS, paginatorAttributes, pdfPalette, recolorPixels } from '../settings.mjs';
 
@@ -134,57 +134,22 @@ export async function openReader({ host, file, format, settings, onRelocate, onD
     if (r.scrollWidth > r.clientWidth + 1 && r.getAttribute('zoom')?.startsWith('fit')) r.setAttribute('zoom', r.getAttribute('zoom'));
   }, 50));
 
-  // Scrolled mode: swiping past the end (start) of a chapter goes to the next (previous) one.
-  // Only a swipe that *starts* at the edge counts, so the momentum of a scroll that merely
-  // reaches the end doesn't skip ahead.
-  const SWIPE = 60; // px of finger travel beyond the edge
-  let swipe = null;
-  const atEdge = () => {
-    const r = view.renderer;
-    return { start: r.start <= 1, end: r.viewSize - r.end <= 2 };
+  // A scrolled page turn can replace the iframe asynchronously. Resolve the next command
+  // against the section on screen after the previous command finishes loading.
+  let navigation = Promise.resolve();
+  let closed = false;
+  const navigate = action => {
+    if (!view.renderer.scrolled) return action();
+    const result = navigation.then(() => { if (!closed) return action(); });
+    navigation = result.catch(console.error);
+    return result;
   };
-  const onTouchStart = e => {
-    swipe = !isPDF && view.renderer.scrolled && e.touches.length === 1
-      ? { y: e.touches[0].screenY, x: e.touches[0].screenX, ...atEdge() } : null;
-  };
-  const onTouchEnd = e => {
-    const t = e.changedTouches[0];
-    if (!swipe || !t) return;
-    const dy = swipe.y - t.screenY;
-    const dx = swipe.x - t.screenX;
-    const { start, end } = swipe;
-    swipe = null;
-    if (Math.abs(dy) < SWIPE || Math.abs(dx) > Math.abs(dy)) return;
-    const now = atEdge();
-    if (dy > 0 && end && now.end) view.next().catch(console.error);
-    else if (dy < 0 && start && now.start) view.prev().catch(console.error);
-  };
-  const watchTouches = target => {
-    target.addEventListener('touchstart', onTouchStart, { passive: true });
-    target.addEventListener('touchend', onTouchEnd, { passive: true });
-  };
-  watchTouches(view);
-  view.addEventListener('load', e => watchTouches(e.detail.doc));
-  // foliate-js ignores the first scroll after a programmatic jump (open, TOC, search, go-to),
-  // even when that jump didn't move the scroll position; such a scroll is never reported, and
-  // its internal anchor stays at the jump target, so a later re-layout (font size, window
-  // resize) would snap back there. When a scroll settles without a relocate, make foliate-js
-  // re-read the visible range with a zero-distance scroll (reports reason null, re-anchors).
-  let settleTimer;
+  if (!isPDF) watchChapterGestures(view, dir => navigate(() => dir > 0 ? view.next() : view.prev()));
+
   view.renderer.addEventListener('scroll', () => {
     scrolledSinceRelocate = true;
     onMovement?.();
-    clearTimeout(settleTimer);
-    if (!isPDF) settleTimer = setTimeout(settle, 400);
   });
-  const settle = () => {
-    if (!scrolledSinceRelocate || !view.renderer.scrolled) return;
-    if (view.renderer.start > 0) view.renderer.prev(0);
-    else {
-      const now = readTopOfViewport();
-      if (now) report(now, { reason: 'scroll' });
-    }
-  };
 
   // Location at the top of the viewport right now (scrolled mode, after an unreported scroll).
   const readTopOfViewport = () => {
@@ -232,7 +197,7 @@ export async function openReader({ host, file, format, settings, onRelocate, onD
         const ok = await controller.goToLocator(locator);
         if (ok) return;
       }
-      await view.init({ showTextStart: false });
+      await navigate(() => view.init({ showTextStart: false }));
     },
 
     /** The live location: latest relocate, or the top of the viewport after a fresh scroll. */
@@ -248,20 +213,20 @@ export async function openReader({ host, file, format, settings, onRelocate, onD
 
     async goToLocator(locator) {
       if (!locator) return false;
-      if ('page' in locator) return !!(await view.goTo(locator.page));
-      if (locator.cfi && await view.goTo(locator.cfi)) return true;
-      if (Number.isInteger(locator.section) && await view.goTo(locator.section)) return true;
-      await view.goToFraction(locator.fraction ?? 0);
+      if ('page' in locator) return !!(await controller.goTo(locator.page));
+      if (locator.cfi && await controller.goTo(locator.cfi)) return true;
+      if (Number.isInteger(locator.section) && await controller.goTo(locator.section)) return true;
+      await controller.goToFraction(locator.fraction ?? 0);
       return true;
     },
-    goTo: target => view.goTo(target),
-    goToFraction: f => view.goToFraction(clamp01(f)),
-    next: distance => view.next(distance),
-    prev: distance => view.prev(distance),
-    goLeft: () => view.goLeft(),
-    goRight: () => view.goRight(),
-    nextSection: () => view.renderer.nextSection?.(),
-    prevSection: () => view.renderer.prevSection?.(),
+    goTo: target => navigate(() => view.goTo(target)),
+    goToFraction: f => navigate(() => view.goToFraction(clamp01(f))),
+    next: distance => navigate(() => view.next(distance)),
+    prev: distance => navigate(() => view.prev(distance)),
+    goLeft: () => navigate(() => view.goLeft()),
+    goRight: () => navigate(() => view.goRight()),
+    nextSection: () => navigate(() => view.renderer.nextSection?.()),
+    prevSection: () => navigate(() => view.renderer.prevSection?.()),
 
     applySettings(s) {
       if (isPDF) {
@@ -290,7 +255,7 @@ export async function openReader({ host, file, format, settings, onRelocate, onD
     clearSearch: () => view.clearSearch(),
 
     destroy() {
-      clearTimeout(settleTimer);
+      closed = true;
       try { view.close(); } catch (e) { console.warn(e); }
       try { book.destroy?.(); } catch (e) { console.warn(e); }
       view.remove();
